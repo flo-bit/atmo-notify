@@ -1,0 +1,24 @@
+{
+	"$schema": "./node_modules/wrangler/config-schema.json",
+	"name": "notify-example",
+	"compatibility_date": "2026-11-10",
+	"compatibility_flags": ["nodejs_als"],
+	"main": ".svelte-kit/cloudflare/_worker.js",
+	"assets": {
+		"binding": "ASSETS",
+		"directory": ".svelte-kit/cloudflare"
+	},
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "notify-example",
+			"migrations_dir": "migrations",
+			// Local only. Create a real database before deploying.
+			"database_id": "00000000-0000-0000-0000-000000000000"
+		}
+	],
+	"vars": {
+		"VAPID_SUBJECT": "mailto:you@example.com"
+	}
+	// Secrets (.dev.vars locally): VAPID_PUBLIC_KEY, VAPID_PRIVATE_JWK
+}

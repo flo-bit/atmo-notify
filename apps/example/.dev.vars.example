@@ -1,0 +1,3 @@
+# Generate with `pnpm setup` (or `pnpm exec notify-vapid`).
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_JWK=

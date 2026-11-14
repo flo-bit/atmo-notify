@@ -1,0 +1,30 @@
+{
+	"name": "@atmo-dev/notify",
+	"version": "0.0.1",
+	"description": "Notifications for one app: a postbox, per-category preferences and web push, in your own Worker.",
+	"type": "module",
+	"sideEffects": false,
+	"license": "MIT",
+	"files": ["dist", "migrations", "bin"],
+	"publishConfig": { "access": "public" },
+	"bin": { "notify-vapid": "./bin/vapid.js" },
+	"exports": {
+		".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" },
+		"./handler": { "types": "./dist/handler.d.ts", "import": "./dist/handler.js" },
+		"./client": { "types": "./dist/client.d.ts", "import": "./dist/client.js" },
+		"./sw": { "types": "./dist/sw.d.ts", "import": "./dist/sw.js" },
+		"./contrail": { "types": "./dist/contrail.d.ts", "import": "./dist/contrail.js" },
+		"./sqlite": { "types": "./dist/sqlite.d.ts", "import": "./dist/sqlite.js" }
+	},
+	"scripts": {
+		"build": "tsup",
+		"check": "tsc --noEmit",
+		"test": "vitest run"
+	},
+	"devDependencies": {
+		"@types/node": "^24.0.0",
+		"tsup": "^8.5.0",
+		"typescript": "^5.9.0",
+		"vitest": "^4.1.8"
+	}
+}

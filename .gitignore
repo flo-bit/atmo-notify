@@ -1,0 +1,10 @@
+node_modules
+dist
+.svelte-kit
+.wrangler
+.env
+.env.*
+!.env.example
+.dev.vars
+*.tsbuildinfo
+.DS_Store
