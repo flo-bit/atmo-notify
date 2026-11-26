@@ -37,6 +37,8 @@ export interface NotifyInput<Category extends string = string> {
 	key?: string;
 	/** Hold the notification back until this time. */
 	sendAt?: Date | number;
+	/** Stop external delivery at this time. The inbox item remains available. */
+	expiresAt?: Date | number;
 }
 
 export interface Notification<Category extends string = string> {
@@ -52,6 +54,8 @@ export interface Notification<Category extends string = string> {
 	createdAt: number;
 	sendAt: number;
 	readAt: number | null;
+	/** External delivery deadline in milliseconds since the epoch, when set. */
+	expiresAt?: number;
 }
 
 export interface Target {
@@ -66,10 +70,11 @@ export interface Target {
 
 /**
  * A way to reach a target. Resolve `'sent'` on success and `'gone'` when the
- * target is permanently dead (it is then removed). Throw to retry later.
+ * target is permanently dead (it is then removed). Use `'skipped'` when delivery
+ * is no longer appropriate. Throw to retry later.
  */
 export interface Channel {
-	send(target: Target, notification: Notification): Promise<'sent' | 'gone'>;
+	send(target: Target, notification: Notification): Promise<'sent' | 'gone' | 'skipped'>;
 }
 
 export interface CategoryConfig {

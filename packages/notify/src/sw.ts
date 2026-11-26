@@ -5,7 +5,6 @@ import type { PushPayload } from './webpush';
 interface WindowClientLike {
 	url: string;
 	focus(): Promise<unknown>;
-	navigate?(url: string): Promise<unknown>;
 }
 
 interface ExtendableEventLike {
@@ -82,24 +81,19 @@ export function handlePush(scope: unknown, options: PushHandlerOptions = {}): vo
 				target = sw.location.origin;
 			}
 			event.waitUntil(
-				(async () => {
-					if (id) {
-						await fetch(`${base}/read`, {
-							method: 'POST',
-							credentials: 'same-origin',
-							headers: { 'content-type': 'application/json' },
-							body: JSON.stringify({ ids: [id] })
-						}).catch(() => undefined);
-					}
-					const windows = await sw.clients.matchAll({ type: 'window', includeUncontrolled: true });
-					const existing = windows.find((client) => client.url.startsWith(sw.location.origin));
-					if (existing) {
-						await existing.focus();
-						if (existing.url !== target) await existing.navigate?.(target);
-						return;
-					}
-					await sw.clients.openWindow(target);
-				})()
+				Promise.all([
+					// Never navigate an unrelated tab: it could contain an unsaved draft.
+					sw.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((windows) => {
+						const existing = windows.find((client) => client.url === target);
+						return existing ? existing.focus() : sw.clients.openWindow(target);
+					}),
+					id && fetch(`${base}/read`, {
+						method: 'POST',
+						credentials: 'same-origin',
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({ ids: [id] })
+					}).catch(() => undefined)
+				])
 			);
 		}
 	);

@@ -43,6 +43,7 @@ interface NotificationRow {
 	created_at: number;
 	send_at: number;
 	read_at: number | null;
+	expires_at: number | null;
 }
 
 interface TargetRow {
@@ -56,7 +57,7 @@ interface TargetRow {
 }
 
 const NOTIFICATION_COLUMNS =
-	'id, recipient, category, key, title, body, uri, subject, actors, created_at, send_at, read_at';
+	'id, recipient, category, key, title, body, uri, subject, actors, created_at, send_at, read_at, expires_at';
 
 function parseJson<T>(value: string | null, fallback: T): T {
 	if (!value) return fallback;
@@ -80,7 +81,8 @@ function toNotification(row: NotificationRow): Notification {
 		actors: parseJson<Actor[]>(row.actors, []),
 		createdAt: row.created_at,
 		sendAt: row.send_at,
-		readAt: row.read_at
+		readAt: row.read_at,
+		...(row.expires_at == null ? {} : { expiresAt: row.expires_at })
 	};
 }
 
@@ -148,9 +150,18 @@ export class Notify<Category extends string = string> {
 		}
 	}
 
-	/** Creates the tables if missing. Alternatively apply migrations/0001_notify.sql. */
+	/** Creates or upgrades the tables. Alternatively apply the SQL migrations. */
 	async setup(): Promise<void> {
 		await this.db.batch(schema.map((sql) => this.db.prepare(sql)));
+		const hasDeadline = () => this.db.prepare("SELECT 1 FROM pragma_table_info('notify_notifications') WHERE name = 'expires_at'").first();
+		if (!(await hasDeadline())) {
+			try {
+				await this.db.prepare('ALTER TABLE notify_notifications ADD COLUMN expires_at INTEGER').run();
+			} catch (error) {
+				// A second Worker may have upgraded it since the schema check.
+				if (!(await hasDeadline())) throw error;
+			}
+		}
 	}
 
 	// ── Sending ────────────────────────────────────────────────────────────
@@ -230,8 +241,8 @@ export class Notify<Category extends string = string> {
 			return this.db
 				.prepare(
 					`INSERT INTO notify_notifications
-					   (id, recipient, category, key, title, body, uri, subject, actors, created_at, send_at)
-					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					   (id, recipient, category, key, title, body, uri, subject, actors, created_at, send_at, expires_at)
+					 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 					 ON CONFLICT (recipient, key) DO NOTHING
 					 RETURNING id`
 				)
@@ -246,27 +257,25 @@ export class Notify<Category extends string = string> {
 					input.subject ?? null,
 					input.actors?.length ? JSON.stringify(input.actors) : null,
 					now,
-					sendAt
+					sendAt,
+					input.expiresAt === undefined ? null : Number(input.expiresAt)
 				);
 		});
 		const results = (await batched(this.db, statements)) as Array<{
 			results?: Array<{ id: string }>;
 		}>;
-		const out: SendResult[] = [];
-		for (let i = 0; i < inputs.length; i++) {
-			const created = results[i]?.results?.[0];
-			if (created) {
-				out.push({ id: created.id, created: true });
-				continue;
-			}
-			const input = inputs[i]!;
-			const existing = await this.db
-				.prepare('SELECT id FROM notify_notifications WHERE recipient = ? AND key = ?')
+		const duplicates = await batched(this.db, inputs.flatMap((input, i) => results[i]?.results?.length ? [] : [
+			this.db.prepare('SELECT id FROM notify_notifications WHERE recipient = ? AND key = ?')
 				.bind(input.recipient, input.key ?? '')
-				.first<{ id: string }>();
-			out.push({ id: existing?.id ?? null, created: false });
-		}
-		return out;
+		])) as typeof results;
+		let duplicate = 0;
+		return inputs.map((_, i) => {
+			const created = results[i]?.results?.[0];
+			return created ? { id: created.id, created: true } : {
+				id: duplicates[duplicate++]?.results?.[0]?.id ?? null,
+				created: false
+			};
+		});
 	}
 
 	/** Removes a notification by key, e.g. when an invite is withdrawn. */
@@ -296,6 +305,9 @@ export class Notify<Category extends string = string> {
 		}
 		if (input.uri !== undefined && !isSafeUri(input.uri)) {
 			throw new TypeError('uri must be an http(s) URL or a same-site path');
+		}
+		if (input.expiresAt !== undefined && !Number.isFinite(Number(input.expiresAt))) {
+			throw new TypeError('expiresAt must be a valid time');
 		}
 		if (input.key !== undefined && (!input.key || input.key.length > 512)) {
 			throw new TypeError('key must be 1-512 characters');
@@ -508,21 +520,27 @@ export class Notify<Category extends string = string> {
 	/**
 	 * Stores `value` under `key` and returns what was there before (`null` the
 	 * first time). Use it to tell whether the fields you notify about changed.
+	 * `refreshAfter` (ms) occasionally refreshes the timestamp even when the
+	 * value matches, so applications can prune state that is no longer checked.
 	 */
 	async track(
 		key: string,
 		value: string,
-		options: { ifNew?: boolean } = {}
+		options: { ifNew?: boolean; refreshAfter?: number } = {}
 	): Promise<string | null> {
-		const previous = await this.peek(key);
+		const row = await this.db.prepare('SELECT value, updated_at FROM notify_state WHERE key = ?')
+			.bind(key).first<{ value: string; updated_at: number }>();
+		const previous = row?.value ?? null;
+		const now = this.now();
 		// `ifNew` records a first sighting without overwriting a known value.
-		if (previous !== value && !(options.ifNew && previous !== null)) {
+		if (!(options.ifNew && row) && (previous !== value ||
+			(row && options.refreshAfter !== undefined && now - row.updated_at >= options.refreshAfter))) {
 			await this.db
 				.prepare(
 					`INSERT INTO notify_state (key, value, updated_at) VALUES (?, ?, ?)
 					 ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
 				)
-				.bind(key, value, this.now())
+				.bind(key, value, now)
 				.run();
 		}
 		return previous;
@@ -545,77 +563,55 @@ export class Notify<Category extends string = string> {
 
 	/**
 	 * Delivers what is due: fans new notifications out to the recipient's targets,
-	 * then attempts pending deliveries. Safe to run concurrently and repeatedly;
+	 * then attempts up to `limit` external deliveries. Inbox-only items never use that budget.
+	 * Safe to run concurrently and repeatedly;
 	 * call it from a cron handler and after sending.
 	 */
 	async deliver(options: { limit?: number } = {}): Promise<DeliverResult> {
 		const limit = Math.min(Math.max(options.limit ?? 40, 1), 500);
-		await this.dispatch(limit);
+		await this.dispatch();
 		return this.attempt(limit);
 	}
 
-	private async dispatch(limit: number): Promise<void> {
+	private async dispatch(): Promise<void> {
 		const now = this.now();
-		const { results: due } = await this.db
-			.prepare(
-				`SELECT id, recipient, category FROM notify_notifications
-				 WHERE dispatched_at IS NULL AND send_at <= ? ORDER BY send_at LIMIT ?`
-			)
-			.bind(now, limit)
-			.all<{ id: string; recipient: string; category: string }>();
-		if (due.length === 0) return;
-
-		const recipients = new Map<string, Promise<{ targets: Target[]; channels: Map<string, string[]> }>>();
-		const lookup = (did: string) => {
-			let entry = recipients.get(did);
-			if (!entry) {
-				entry = Promise.all([this.listTargets(did), this.getPreferences(did)]).then(
-					([targets, preferences]) => ({
-						targets,
-						channels: new Map(preferences.map((p) => [p.category as string, p.channels]))
-					})
-				);
-				recipients.set(did, entry);
-			}
-			return entry;
-		};
-
-		const statements: SqlStatement[] = [];
-		for (const notification of due) {
-			const { targets, channels } = await lookup(notification.recipient);
-			const wanted = channels.get(notification.category) ?? [];
-			for (const target of targets) {
-				if (!wanted.includes(target.channel)) continue;
-				statements.push(
-					this.db
-						.prepare(
-							`INSERT INTO notify_deliveries (notification_id, target_id, next_attempt_at, updated_at)
-							 VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING`
-						)
-						.bind(notification.id, target.id, now, now)
-				);
-			}
-			// Marked after its delivery rows within the same ordered batch, so a
-			// crash can only leave a notification to be dispatched again.
-			statements.push(
-				this.db
-					.prepare('UPDATE notify_notifications SET dispatched_at = ? WHERE id = ?')
-					.bind(now, notification.id)
-			);
-		}
-		await batched(this.db, statements);
+		const defaults = Object.fromEntries(Object.entries<CategoryConfig>(this.categories)
+			.map(([key, category]) => [key, (category.channels ?? []).join('+')]));
+		// Set-based fan-out costs no per-recipient round trips. Attempt limits apply
+		// to actual targets, not the inbox rows that have no external channel.
+		await this.db.batch([
+			this.db.prepare(`INSERT INTO notify_deliveries (notification_id, target_id, next_attempt_at, updated_at)
+				SELECT n.id, t.id, ?, ? FROM notify_notifications n
+				JOIN notify_targets t ON t.did = n.recipient
+				JOIN json_each(?) c ON c.key = n.category
+				LEFT JOIN notify_preferences p ON p.did = n.recipient AND p.category = n.category
+				WHERE n.dispatched_at IS NULL AND n.send_at BETWEEN ? AND ? AND n.read_at IS NULL
+				AND (n.expires_at IS NULL OR n.expires_at > ?)
+				AND t.channel IN (SELECT value FROM json_each(?))
+				AND instr('+' || COALESCE(p.channels, c.value) || '+', '+' || t.channel || '+') > 0
+				ON CONFLICT DO NOTHING`).bind(now, now, JSON.stringify(defaults), now - this.maxDelay, now, now, JSON.stringify(Object.keys(this.channels))),
+			this.db.prepare('UPDATE notify_notifications SET dispatched_at = ? WHERE dispatched_at IS NULL AND send_at <= ?').bind(now, now)
+		]);
 	}
 
 	private async attempt(limit: number): Promise<DeliverResult> {
 		const result: DeliverResult = { sent: 0, retried: 0, failed: 0, gone: 0, skipped: 0 };
 		const now = this.now();
+		// Expired work must not consume the attempt budget or be retried later.
+		await this.db.prepare(`UPDATE notify_deliveries SET status = 'skipped', updated_at = ?, claim = NULL, claimed_until = NULL
+			WHERE status = 'pending' AND (claimed_until IS NULL OR claimed_until <= ?)
+			AND EXISTS (SELECT 1 FROM notify_notifications n WHERE n.id = notify_deliveries.notification_id
+				AND (n.expires_at <= ? OR n.send_at < ? OR n.read_at IS NOT NULL))`)
+			.bind(now, now, now, now - this.maxDelay).run();
 		const claim = crypto.randomUUID();
 		const due = `status = 'pending' AND next_attempt_at <= ? AND (claimed_until IS NULL OR claimed_until <= ?)`;
 		await this.db
 			.prepare(
 				`UPDATE notify_deliveries SET claim = ?, claimed_until = ?
 				 WHERE ${due} AND rowid IN (
-				   SELECT rowid FROM notify_deliveries WHERE ${due} ORDER BY next_attempt_at LIMIT ?
+				   SELECT d.rowid FROM notify_deliveries d JOIN notify_notifications n ON n.id = d.notification_id
+				   WHERE ${due}
+				   ORDER BY n.expires_at IS NULL, n.expires_at, d.next_attempt_at, d.rowid LIMIT ?
 				 )`
 			)
 			.bind(claim, now + LEASE_MS, now, now, now, now, limit)
@@ -625,7 +621,7 @@ export class Notify<Category extends string = string> {
 			.prepare(
 				`SELECT d.notification_id, d.target_id, d.attempts,
 				        n.id, n.recipient, n.category, n.key, n.title, n.body, n.uri, n.subject,
-				        n.actors, n.created_at, n.send_at, n.read_at,
+				        n.actors, n.created_at, n.send_at, n.read_at, n.expires_at,
 				        t.id AS t_id, t.did AS t_did, t.channel AS t_channel, t.ref AS t_ref,
 				        t.label AS t_label, t.config AS t_config, t.created_at AS t_created_at
 				 FROM notify_deliveries d
@@ -673,6 +669,7 @@ export class Notify<Category extends string = string> {
 				}
 				const preference = (await currentPreferences(row.recipient)).find((p) => p.category === row.category);
 				if (row.read_at !== null || now - row.send_at > this.maxDelay ||
+					(row.expires_at !== null && row.expires_at <= this.now()) ||
 					!preference?.enabled || !preference.channels.includes(row.t_channel)) {
 					await finish(row, 'skipped');
 					result.skipped++;
@@ -693,8 +690,8 @@ export class Notify<Category extends string = string> {
 						await this.dropTarget(target.id);
 						result.gone++;
 					} else {
-						await finish(row, 'sent');
-						result.sent++;
+						await finish(row, outcome);
+						result[outcome]++;
 					}
 				} catch (error) {
 					const attempts = row.attempts + 1;

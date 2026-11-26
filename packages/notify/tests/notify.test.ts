@@ -109,6 +109,41 @@ describe('postbox', () => {
 });
 
 describe('delivery', () => {
+	it('uses the attempt budget for targets, not inbox-only or expired notifications', async () => {
+		const { notify, clock, push } = await setup();
+		await notify.addTarget(ALICE, target);
+		await notify.send({ recipient: ALICE, category: 'rsvp', title: 'Inbox only' });
+		await notify.send({ recipient: ALICE, category: 'reminder', title: 'Expired', expiresAt: clock.now + 1 });
+		clock.now += 1;
+		await notify.send({ recipient: ALICE, category: 'reminder', title: 'Still due', expiresAt: clock.now + 1000 });
+		expect(await notify.deliver({ limit: 1 })).toMatchObject({ sent: 1 });
+		expect(push.sent.map((s) => s.notification.title)).toEqual(['Still due']);
+		expect((await notify.list(ALICE)).items).toHaveLength(3);
+	});
+
+	it('attempts time-sensitive delivery before an older non-expiring push', async () => {
+		const { notify, clock, push } = await setup();
+		await notify.addTarget(ALICE, target);
+		await notify.send({ recipient: ALICE, category: 'invite', title: 'Regular' });
+		clock.now++;
+		await notify.send({ recipient: ALICE, category: 'reminder', title: 'Urgent', expiresAt: clock.now + 5000 });
+		await notify.deliver({ limit: 1 });
+		expect(push.sent.map((s) => s.notification.title)).toEqual(['Urgent']);
+		await notify.deliver({ limit: 1 });
+		expect(push.sent.map((s) => s.notification.title)).toEqual(['Urgent', 'Regular']);
+	});
+
+	it('does not retry a reminder at or after its deadline', async () => {
+		const { notify, clock, push } = await setup();
+		await notify.addTarget(ALICE, target);
+		await notify.send({ recipient: ALICE, category: 'reminder', title: 'Upcoming', expiresAt: clock.now + 60_000 });
+		push.state.outcome = 'throw';
+		expect(await notify.deliver()).toMatchObject({ retried: 1 });
+		clock.now += 60_000;
+		push.state.outcome = 'sent';
+		expect(await notify.deliver({ limit: 1 })).toMatchObject({ sent: 0 });
+		expect(push.sent).toHaveLength(0);
+	});
 	it('never sends a previous account’s pending delivery to a reassigned device', async () => {
 		const { notify, push, clock } = await setup();
 		await notify.addTarget(ALICE, target);
@@ -253,11 +288,11 @@ describe('delivery', () => {
 		await notify.addTarget(ALICE, target);
 		await notify.send({ recipient: ALICE, category: 'invite', title: 'read' });
 		await notify.markRead(ALICE);
-		expect(await notify.deliver()).toMatchObject({ skipped: 1 });
+		expect(await notify.deliver()).toMatchObject({ sent: 0 });
 
 		await notify.send({ recipient: ALICE, category: 'invite', title: 'late' });
 		clock.now += 25 * 60 * 60_000;
-		expect(await notify.deliver()).toMatchObject({ skipped: 1 });
+		expect(await notify.deliver()).toMatchObject({ sent: 0 });
 		expect(push.sent).toHaveLength(0);
 	});
 

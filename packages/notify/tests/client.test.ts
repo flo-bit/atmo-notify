@@ -12,7 +12,7 @@ it('returns off rather than waiting forever when no service worker exists', asyn
 	expect(await createNotifyClient().push.state()).toBe('off');
 });
 
-it('removes the authenticated target before unsubscribing the browser', async () => {
+it.each([200, 503])('unsubscribes locally first even when server deletion returns %i', async (status) => {
 	const calls: string[] = [];
 	const subscription = { endpoint: 'https://fcm.googleapis.com/test', unsubscribe: async () => { calls.push('unsubscribe'); return true; } };
 	vi.stubGlobal('window', { PushManager: {}, Notification: {} });
@@ -21,8 +21,8 @@ it('removes the authenticated target before unsubscribing the browser', async ()
 	} });
 	const request = vi.fn(async (_input: unknown, init?: RequestInit) => {
 		calls.push(init?.method ?? 'GET');
-		return new Response('{}');
+		return new Response('{}', { status });
 	}) as unknown as typeof fetch;
 	expect(await createNotifyClient({ fetch: request }).push.disable()).toBe('off');
-	expect(calls).toEqual(['DELETE', 'unsubscribe']);
+	expect(calls).toEqual(['unsubscribe', 'DELETE']);
 });

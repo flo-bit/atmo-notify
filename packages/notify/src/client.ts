@@ -21,9 +21,10 @@ export function createNotifyClient(options: NotifyClientOptions = {}) {
 	const base = (options.base ?? '/api/notify').replace(/\/$/, '');
 	const request = options.fetch ?? ((input, init) => fetch(input, init));
 
-	async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+	async function call<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
 		const response = await request(base + path, {
 			method,
+			signal,
 			headers: body === undefined ? undefined : { 'content-type': 'application/json' },
 			body: body === undefined ? undefined : JSON.stringify(body)
 		});
@@ -52,6 +53,10 @@ export function createNotifyClient(options: NotifyClientOptions = {}) {
 			if (query.limit) params.set('limit', String(query.limit));
 			const suffix = params.size ? `?${params}` : '';
 			return call<InboxPage & { unread: number }>('GET', `/inbox${suffix}`);
+		},
+		/** Reads the badge count without enrolling or returning inbox items. */
+		unread() {
+			return call<{ unread: number }>('GET', '/unread');
 		},
 		/** Marks the given notifications read, or all of them when omitted. */
 		markRead(ids?: string[]) {
@@ -101,12 +106,14 @@ export function createNotifyClient(options: NotifyClientOptions = {}) {
 				await call('POST', '/push', { subscription: current.toJSON() });
 				return 'on';
 			},
-			async disable(): Promise<PushState> {
+			async disable(options: { signal?: AbortSignal } = {}): Promise<PushState> {
 				if (!pushSupported()) return 'unsupported';
 				const current = await subscription();
 				if (current) {
-					await call('DELETE', '/push', { endpoint: current.endpoint });
-					await current.unsubscribe();
+					// Stop receiving messages locally even if the server is unreachable.
+					const locallyDisabled = await current.unsubscribe().catch(() => false);
+					await call('DELETE', '/push', { endpoint: current.endpoint }, options.signal).catch(() => {});
+					if (!locallyDisabled && (await subscription())) throw new Error('Could not unsubscribe this device');
 				}
 				return 'off';
 			}

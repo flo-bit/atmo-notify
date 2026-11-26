@@ -108,6 +108,17 @@ describe('webPush', () => {
 		});
 	});
 
+	it('caps provider TTL at the deadline and does not send expired payloads', async () => {
+		const f = await fixture();
+		const now = Date.now();
+		expect(await f.channel.send(f.target, { ...notification, expiresAt: now + 5000 })).toBe('sent');
+		const ttl = Number(new Headers(f.calls[0]?.init.headers).get('TTL'));
+		expect(ttl).toBeGreaterThanOrEqual(0);
+		expect(ttl).toBeLessThanOrEqual(5);
+		expect(await f.channel.send(f.target, { ...notification, expiresAt: now })).toBe('skipped');
+		expect(f.calls).toHaveLength(1);
+	});
+
 	it('reports expired subscriptions as gone and other failures as retryable', async () => {
 		const f = await fixture();
 		f.respond.status = 410;

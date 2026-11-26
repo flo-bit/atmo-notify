@@ -20,8 +20,8 @@ pnpm add @atmo-dev/notify
 pnpm exec notify-vapid   # prints VAPID_PUBLIC_KEY, VAPID_PRIVATE_JWK, VAPID_SUBJECT
 ```
 
-Copy `node_modules/@atmo-dev/notify/migrations/0001_notify.sql` into your D1 migrations (or call
-`notify.setup()` once). Use a database you never rebuild: subscriptions, preferences and the
+Apply the SQL files in `node_modules/@atmo-dev/notify/migrations/` in order, or call
+`notify.setup()` to create or upgrade the schema. Use one of these approaches, not both. Use a database you never rebuild: subscriptions, preferences and the
 postbox are authoritative data, unlike an index.
 
 ```ts
@@ -65,6 +65,8 @@ ctx.waitUntil(notify.deliver());
   replays and a second app deriving the same notification all agree on its identity.
 - `sendAt` holds a notification back: it stays out of the postbox and is not pushed until due.
   `notify.cancel(recipient, key)` withdraws it.
+- `expiresAt` stops external delivery at a deadline without removing the postbox item.
+  For event reminders, use the event's start time. Web push caps provider TTL at the time left.
 - `sendMany([...])` records a fan-out in batches.
 - With `audience: 'enrolled'`, only people who have used the app are notified. The HTTP handler
   enrolls every signed-in user who opens their postbox; call `notify.enroll(did)` to do it
@@ -75,7 +77,8 @@ ctx.waitUntil(notify.deliver());
 
 `send` only writes. `notify.deliver()` fans due notifications out to the recipient's targets and
 attempts pending deliveries. Call it after sending and from a cron trigger; overlapping runs are
-safe.
+safe. The limit applies to attempts against external targets, not postbox-only items.
+Time-sensitive deliveries are attempted in deadline order before those without a deadline.
 
 ```ts
 async scheduled(_event, env, ctx) {
@@ -109,6 +112,7 @@ import { createNotifyClient } from '@atmo-dev/notify/client';
 
 const client = createNotifyClient();
 const { items, cursor, unread } = await client.inbox();
+await client.unread();                 // count only, no enrollment write
 await client.markRead([items[0].id]);   // or markRead() for all
 await client.setPreference('rsvp', ['push']);   // [] = postbox only, 'off' = nothing, null = default
 

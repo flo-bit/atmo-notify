@@ -198,13 +198,16 @@ export function webPush(options: WebPushOptions): Channel {
 				base64UrlDecode(auth),
 				utf8(JSON.stringify(pushPayload(notification)))
 			);
+			const authorization = await vapidAuthorization(target.ref, options);
+			const remaining = notification.expiresAt === undefined ? Infinity : notification.expiresAt - Date.now();
+			if (remaining <= 0) return 'skipped';
 			const response = await send(target.ref, {
 				method: 'POST',
 				headers: {
-					Authorization: await vapidAuthorization(target.ref, options),
+					Authorization: authorization,
 					'Content-Encoding': 'aes128gcm',
 					'Content-Type': 'application/octet-stream',
-					TTL: String(options.ttl ?? 86_400)
+					TTL: String(Math.min(options.ttl ?? 86_400, Math.floor(remaining / 1000)))
 				},
 				body
 			});

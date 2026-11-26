@@ -70,6 +70,8 @@ export function createNotifyHandler(notify: Notify<string>, options: NotifyHandl
 					]);
 					return json({ ...page, unread });
 				}
+				case 'GET /unread':
+					return json({ unread: await notify.unreadCount(did) });
 				case 'POST /read': {
 					const ids = body.ids;
 					if (ids !== undefined && !(Array.isArray(ids) && ids.every((id) => typeof id === 'string'))) {
